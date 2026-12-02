@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Hide the Wayle bar on each monitor until the mouse touches its left edge.
+
+Wayle does not report whether a panel is open, so a shown bar stays while the
+mouse is within PANEL_ZONE of the edge. Stopping this script shows all bars.
+"""
+import fcntl
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+EDGE = 2           # px from the left edge that reveals the bar
+PANEL_ZONE = 480   # px from the left edge in which a shown bar stays
+HIDE_DELAY = 0.4   # seconds outside the zone before hiding
+POLL = 0.1
+RESYNC = 2.0       # seconds between checks of real bar and monitor state
+
+RUNTIME = os.environ["XDG_RUNTIME_DIR"]
+SOCKET = f"{RUNTIME}/hypr/{os.environ['HYPRLAND_INSTANCE_SIGNATURE']}/.socket.sock"
+
+
+def hypr(command):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(1)
+        s.connect(SOCKET)
+        s.send(command.encode())
+        data = b""
+        while chunk := s.recv(65536):
+            data += chunk
+    return data.decode()
+
+
+def panel(action, monitor):
+    subprocess.run(["wayle", "panel", action, monitor], timeout=5,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def get_monitors():
+    result = {}
+    for m in json.loads(hypr("j/monitors")):
+        w, h = m["width"], m["height"]
+        if m["transform"] % 2:
+            w, h = h, w
+        result[m["name"]] = (m["x"], m["y"], w / m["scale"], h / m["scale"])
+    return result
+
+
+def visible_bars():
+    prefix = "wayle-bar-"
+    return {layer["namespace"][len(prefix):]
+            for m in json.loads(hypr("j/layers")).values()
+            for level in m["levels"].values()
+            for layer in level if layer["namespace"].startswith(prefix)}
+
+
+def main():
+    lock = open(f"{RUNTIME}/wayle-auto-hide.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("auto-hide is already running")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+
+    monitors, shown, left_at, next_sync = {}, set(), {}, 0
+    try:
+        while True:
+            try:
+                now = time.monotonic()
+                if now >= next_sync:
+                    monitors, shown = get_monitors(), visible_bars()
+                    next_sync = now + RESYNC
+                x, y = (int(v) for v in hypr("cursorpos").split(","))
+                for name, (mx, my, w, h) in monitors.items():
+                    dx = x - mx
+                    inside = my <= y < my + h and 0 <= dx < w
+                    if name not in shown:
+                        if inside and dx < EDGE:
+                            panel("show", name)
+                            shown.add(name)
+                            left_at.pop(name, None)
+                    elif inside and dx < PANEL_ZONE:
+                        left_at.pop(name, None)
+                    elif now - left_at.setdefault(name, now) >= HIDE_DELAY:
+                        panel("hide", name)
+                        shown.discard(name)
+                        left_at.pop(name, None)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                if not os.path.exists(SOCKET):
+                    return  # Hyprland exited
+                time.sleep(1)
+            time.sleep(POLL)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        for name in monitors:
+            panel("show", name)
+
+
+if __name__ == "__main__":
+    main()
